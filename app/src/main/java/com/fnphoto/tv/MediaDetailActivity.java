@@ -93,6 +93,7 @@ public class MediaDetailActivity extends FragmentActivity {
     private boolean reloadOnStart;
     private Call<?> collectCall;
     private boolean collectPending;
+    private int collectGeneration;
     private DetailSessionStore sessionStore;
     private String sessionId;
     private String sessionOwner;
@@ -235,6 +236,7 @@ public class MediaDetailActivity extends FragmentActivity {
 
         loadState.next();
         navigationState.next();
+        cancelCollectRequest();
         clearImageRequests("photo".equals(item.getType()) ? photoUrl(item) : null);
         releasePlayers();
         isVideoPlaying = false;
@@ -897,12 +899,9 @@ public class MediaDetailActivity extends FragmentActivity {
 
     private void applyZoom() {
         if (imageView != null && !isVideoPlaying) {
-            Matrix matrix = new Matrix();
-            float pivotX = imageView.getWidth() / 2f;
-            float pivotY = imageView.getHeight() / 2f;
-            matrix.postScale(currentScale, currentScale, pivotX, pivotY);
-            imageView.setScaleType(ImageView.ScaleType.MATRIX);
-            imageView.setImageMatrix(matrix);
+            isZoomed = currentScale > 1.0f;
+            imageView.setScaleX(currentScale);
+            imageView.setScaleY(currentScale);
         }
     }
 
@@ -1387,6 +1386,14 @@ public class MediaDetailActivity extends FragmentActivity {
         infoVisible = false;
     }
 
+    private void cancelCollectRequest() {
+        collectGeneration++;
+        Call<?> pending = collectCall;
+        collectCall = null;
+        collectPending = false;
+        if (pending != null) pending.cancel();
+    }
+
     private void toggleCollect() {
         if (getIntent().getBooleanExtra("SHARED_ALBUM_READ_ONLY", false)) {
             Toast.makeText(this, "共享相册暂不支持收藏操作", Toast.LENGTH_SHORT).show();
@@ -1399,13 +1406,14 @@ public class MediaDetailActivity extends FragmentActivity {
         try { photoId = Integer.parseInt(item.getId()); }
         catch (NumberFormatException e) { collectFailed("无法获取媒体ID"); return; }
         collectPending = true;
+        final int generation = ++collectGeneration;
         String authx = FnAuthUtils.generateAuthX("/p/api/v1/photo/detail/" + photoId, "GET", null);
         Call<FnHttpApi.PhotoDetailResponse> read = api.getPhotoDetail(token, authx, photoId);
         collectCall = read;
         read.enqueue(new Callback<FnHttpApi.PhotoDetailResponse>() {
             @Override public void onResponse(Call<FnHttpApi.PhotoDetailResponse> call,
                     Response<FnHttpApi.PhotoDetailResponse> response) {
-                if (call.isCanceled()) return;
+                if (call.isCanceled() || isFinishing() || generation != collectGeneration || call != collectCall) return;
                 FnHttpApi.PhotoDetailResponse body = response.body();
                 if (!response.isSuccessful() || body == null || body.code != 0 || body.data == null
                         || body.data.info == null || body.data.info.id != photoId) {
@@ -1414,15 +1422,16 @@ public class MediaDetailActivity extends FragmentActivity {
                 }
                 int target = CollectState.target(body.data.info.isCollect);
                 if (target < 0) { collectFailed("收藏状态无效，请重试"); return; }
-                writeCollect(photoId, target);
+                writeCollect(photoId, target, generation);
             }
             @Override public void onFailure(Call<FnHttpApi.PhotoDetailResponse> call, Throwable t) {
-                if (!call.isCanceled()) collectFailed("读取收藏状态失败，请重试");
+                if (call.isCanceled() || isFinishing() || generation != collectGeneration || call != collectCall) return;
+                collectFailed("读取收藏状态失败，请重试");
             }
         });
     }
 
-    private void writeCollect(int photoId, final int target) {
+    private void writeCollect(int photoId, final int target, final int generation) {
         String body = "id=" + photoId + "&collect=" + target;
         String authx = FnAuthUtils.generateAuthX("/p/api/v1/photo/collect", "POST", body);
         Call<FnHttpApi.BaseResponse> write = api.toggleCollect(token, authx, photoId, target);
@@ -1430,7 +1439,7 @@ public class MediaDetailActivity extends FragmentActivity {
         write.enqueue(new Callback<FnHttpApi.BaseResponse>() {
             @Override public void onResponse(Call<FnHttpApi.BaseResponse> call,
                     Response<FnHttpApi.BaseResponse> response) {
-                if (call.isCanceled()) return;
+                if (call.isCanceled() || isFinishing() || generation != collectGeneration || call != collectCall) return;
                 if (!response.isSuccessful() || response.body() == null || !response.body().isSuccessful()) {
                     collectFailed("更新收藏失败，请重试");
                     return;
@@ -1443,7 +1452,8 @@ public class MediaDetailActivity extends FragmentActivity {
                         target == 1 ? "已收藏 ❤️" : "已取消收藏 ♡", Toast.LENGTH_SHORT).show();
             }
             @Override public void onFailure(Call<FnHttpApi.BaseResponse> call, Throwable t) {
-                if (!call.isCanceled()) collectFailed("更新收藏失败，请重试");
+                if (call.isCanceled() || isFinishing() || generation != collectGeneration || call != collectCall) return;
+                collectFailed("更新收藏失败，请重试");
             }
         });
     }
@@ -1562,9 +1572,16 @@ public class MediaDetailActivity extends FragmentActivity {
             }
         }
         if (infoVisible) {
-            if (keyCode == KeyEvent.KEYCODE_INFO || keyCode == KeyEvent.KEYCODE_BACK) {
+            if (keyCode == KeyEvent.KEYCODE_INFO || keyCode == KeyEvent.KEYCODE_BACK
+                    || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 hideInfoOverlay();
                 return true;
+            }
+            if (infoOverlay instanceof android.widget.ScrollView
+                    && (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN)) {
+                int delta = Math.round(120 * getResources().getDisplayMetrics().density);
+                ((android.widget.ScrollView) infoOverlay).smoothScrollBy(
+                        0, keyCode == KeyEvent.KEYCODE_DPAD_UP ? -delta : delta);
             }
             return true;
         }
@@ -1603,6 +1620,11 @@ public class MediaDetailActivity extends FragmentActivity {
                 }
                 return true;
             case KeyEvent.KEYCODE_BACK:
+                if (!isVideoPlaying && currentScale > 1.0f) {
+                    currentScale = 1.0f;
+                    applyZoom();
+                    return true;
+                }
                 finish();
                 return true;
             case KeyEvent.KEYCODE_DPAD_CENTER:
@@ -1693,9 +1715,7 @@ public class MediaDetailActivity extends FragmentActivity {
     protected void onStop() {
         if (slideshow.active() && currentVideoItem != null) suppressedVideoId = currentVideoItem.getId();
         if (slideshowDialog != null) slideshowDialog.dismiss();
-        if (collectCall != null) collectCall.cancel();
-        collectCall = null;
-        collectPending = false;
+        cancelCollectRequest();
         loadState.next();
         navigationState.next();
         clearImageRequests();

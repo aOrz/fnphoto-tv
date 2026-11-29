@@ -94,6 +94,7 @@ public class SettingsActivity extends FragmentActivity {
         contentLayout.addView(cacheCard);
 
         LinearLayout actionCard = createCard();
+        ((LinearLayout.LayoutParams) actionCard.getLayoutParams()).topMargin = dp(12);
         TextView action = new TextView(this);
         action.setText("清空图片缓存");
         action.setTextColor(DANGER);
@@ -134,6 +135,7 @@ public class SettingsActivity extends FragmentActivity {
         scrollView.addView(contentLayout);
         root.addView(scrollView);
         setContentView(root);
+        action.requestFocus();
     }
 
     private void addSectionHeader(String title) {
